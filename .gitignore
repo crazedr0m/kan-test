@@ -1,0 +1,47 @@
+# Virtual environment
+.venv/
+venv/
+
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+.Python
+*.egg-info/
+dist/
+build/
+
+# Environment
+.env
+.env.*
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Logs
+*.log
+logs/
+
+# Model weights
+*.pt
+*.pth
+*.bin
+*.onnx
+
+# Data files (if not tracked)
+data/
+*.csv
+*.parquet
+*.h5
+
+# Temporary files
+*.tmp
+*.temp
