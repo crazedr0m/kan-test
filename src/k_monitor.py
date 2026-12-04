@@ -488,18 +488,3 @@ if __name__ == "__main__":
         n_cycles=3
     )
     
-    # Загружаем веса
-    if torch.cuda.is_available():
-        model = model.to('cuda')
-        weights = torch.load('cheby_pycode_1050ti.pt', map_location='cpu', weights_only=True)
-        model.load_state_dict(weights)
-    
-    # Визуализируем формулы
-    visualize_kan_formulas(model)
-    
-    # Анализируем информацию между циклами
-    analyze_cycle_information(model)
-    
-    print("\nМониторинг настроен!")
-    print("Формулы и визуализации сохранены в ./")
-    

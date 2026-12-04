@@ -92,9 +92,13 @@ class MultiCycleAttention(nn.Module):
         B, T, C = x.shape
         
         # KAN transformation для q, k, v
-        q = self.q_kan(x).view(B, T, self.n_heads, self.head_dim).transpose(1, 2)
-        k = self.k_kan(x).view(B, T, self.n_heads, self.head_dim).transpose(1, 2)
-        v = self.v_kan(x).view(B, T, self.n_heads, self.head_dim).transpose(1, 2)
+        # Важно: после q_kan размерность меняется на d_model
+        q_temp = self.q_kan(x)  # [B, T, d_model]
+        q = q_temp.view(B, T, self.n_heads, self.head_dim).transpose(1, 2)
+        k_temp = self.k_kan(x)
+        k = k_temp.view(B, T, self.n_heads, self.head_dim).transpose(1, 2)
+        v_temp = self.v_kan(x)
+        v = v_temp.view(B, T, self.n_heads, self.head_dim).transpose(1, 2)
 
         # RoPE
         cos = self.cos_cached[:, :, :T, :]
