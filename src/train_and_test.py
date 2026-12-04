@@ -1,7 +1,7 @@
 import torch
 from torch.utils.data import Dataset, DataLoader
 from tokenizers import Tokenizer
-from model import PyCodeChebyKAN  # Импортируем класс модели под 1050 Ti
+from model_cuda_kernels import PyCodeChebyKAN_CUDA  # Модель с CUDA ядрами
 
 class CodeDataset(Dataset):
     def __init__(self, text_path, tok_path, seq_len=384):
@@ -43,20 +43,26 @@ def main():
     tok = Tokenizer.from_file("py_kan_tok.json")
     dataset = CodeDataset("ml_dataset.txt", "py_kan_tok.json", seq_len=384)
 
-    # batch_size=2 идеально ложится в 4 ГБ VRAM
-    loader = DataLoader(dataset, batch_size=2, shuffle=True, drop_last=True)
+    # batch_size=1 для RTX 3060 (12GB VRAM)
+    loader = DataLoader(dataset, batch_size=1, shuffle=True, drop_last=True)
 
-    model = PyCodeChebyKAN(vocab_size=4096, d_model=192, n_layers=4, n_heads=4, degree=3).to(device)
-    optimizer = torch.optim.AdamW(model.parameters(), lr=4e-4, weight_decay=0.05)
-
-    grad_accum = 16
+    model = PyCodeChebyKAN_CUDA(vocab_size=4096, d_model=256, n_layers=6, n_heads=4, degree=3,
+                                use_kv_cache=False, use_bfloat16=False).to(device)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=5e-4, weight_decay=0.1)
+    
+    # Grad accum
+    grad_accum = 8
     optimizer.zero_grad()
-
+    
     print("Начинаем обучение на", torch.cuda.get_device_name(0))
-    for epoch in range(3):
+    for epoch in range(10):
         for step, (x, y) in enumerate(loader):
             x, y = x.to(device), y.to(device)
-            _, loss = model(x, targets=y)
+            
+            # Используем fp16 для обучения на RTX 3060
+            with torch.autocast(device_type='cuda', dtype=torch.float16, enabled=True):
+                _, loss = model(x, targets=y)
+            
             (loss / grad_accum).backward()
 
             if (step + 1) % grad_accum == 0:
@@ -67,7 +73,7 @@ def main():
             if step % 200 == 0:
                 print(f"Эпоха {epoch+1} | Шаг {step}/{len(loader)} | Loss: {loss.item():.4f}")
 
-            if step > 0 and step % 1000 == 0:
+            if step > 0 and step % 200 == 0:
                 generate_sample(model, tok, device=device)
                 torch.save(model.state_dict(), "cheby_pycode_1050ti.pt")
 

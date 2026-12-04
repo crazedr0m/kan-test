@@ -109,7 +109,7 @@ class ChebyCodeBlock(nn.Module):
 
 
 class PyCodeChebyKAN(nn.Module):
-    def __init__(self, vocab_size: int = 8192, d_model: int = 384, n_layers: int = 6, n_heads: int = 6, degree: int = 4):
+    def __init__(self, vocab_size: int = 8192, d_model: int = 256, n_layers: int = 6, n_heads: int = 4, degree: int = 3):
         super().__init__()
         self.emb = nn.Embedding(vocab_size, d_model)
         self.blocks = nn.ModuleList([ChebyCodeBlock(d_model, n_heads, degree) for _ in range(n_layers)])
