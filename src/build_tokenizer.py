@@ -13,13 +13,13 @@ trainer = trainers.BpeTrainer(
 )
 
 # Обучаем на датасете
-with open("ml_dataset.txt", "r", encoding="utf-8") as f:
+with open("data/ml_dataset.txt", "r", encoding="utf-8") as f:
     text = f.read()
 
 tokenizer.train_from_iterator([text], trainer=trainer)
 
 # Сохраняем
-tokenizer.save("py_kan_tok.json")
+tokenizer.save("data/py_kan_tok.json")
 print(f"Токенизатор создан! Словарь: {tokenizer.get_vocab_size()} токенов")
 
 # Проверим

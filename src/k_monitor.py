@@ -8,12 +8,23 @@
 """
 
 import sys
+import os
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+import matplotlib
+matplotlib.use('Agg')
 import matplotlib.pyplot as plt
 import numpy as np
 from torch.utils.hooks import RemovableHandle
+
+# Директория для визуализаций
+VIZ_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'outputs', 'viz')
+os.makedirs(VIZ_DIR, exist_ok=True)
+
+# Импортируем классы для визуализации
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
+from model_mc import FastChebyKANLayer, MultiCycleAttention
 
 # ============================================================================
 # КЛАСС ДЛЯ МОНИТОРИНГА KAN
@@ -156,7 +167,7 @@ class KANMonitor:
                     axes[out_idx].grid(True)
                 
                 plt.tight_layout()
-                plt.savefig(f"kan_polynomials_{layer_name}.png")
+                plt.savefig(os.path.join(VIZ_DIR, f"kan_polynomials_{layer_name}.png"))
                 plt.close()
                 print(f"Saved: kan_polynomials_{layer_name}.png")
                 return
@@ -179,7 +190,7 @@ class KANMonitor:
                     plt.title("Cycle Buffer")
                     plt.xlabel("Position")
                     plt.ylabel("Feature")
-                    plt.savefig(f"attention_cycle_buffer_{name}.png")
+                    plt.savefig(os.path.join(VIZ_DIR, f"attention_cycle_buffer_{name}.png"))
                     plt.close()
                     print(f"Saved: attention_cycle_buffer_{name}.png")
 
@@ -241,7 +252,7 @@ class TrainingMonitor:
         ax.set_title('Training Loss')
         ax.grid(True)
         
-        plt.savefig('training_loss.png')
+        plt.savefig(os.path.join(VIZ_DIR, 'training_loss.png'))
         plt.close()
         
         print("Saved training_loss.png")
@@ -262,7 +273,7 @@ class TrainingMonitor:
         ax.set_title('Learning Rate History')
         ax.grid(True)
         
-        plt.savefig('learning_rate_history.png')
+        plt.savefig(os.path.join(VIZ_DIR, 'learning_rate_history.png'))
         plt.close()
         
         print("Saved learning_rate_history.png")
@@ -316,7 +327,7 @@ def visualize_kan_coefficients(model, layer_name=None):
             axes[1].grid(True)
             
             plt.tight_layout()
-            plt.savefig(f"kan_coefficients_{name}.png")
+            plt.savefig(os.path.join(VIZ_DIR, f"kan_coefficients_{name}.png"))
             plt.close()
             
             print(f"Saved: kan_coefficients_{name}.png")
@@ -377,7 +388,7 @@ def analyze_cycle_information(model, module_name=None):
             axes[1, 1].set_ylabel("Change")
             
             plt.tight_layout()
-            plt.savefig(f"cycle_information_{name}.png")
+            plt.savefig(os.path.join(VIZ_DIR, f"cycle_information_{name}.png"))
             plt.close()
             
             print(f"Saved: cycle_information_{name}.png")
@@ -461,7 +472,7 @@ def visualize_kan_formulas(model):
             ax.set_title(f"KAN Formula: {name}")
             ax.axis('off')
             plt.tight_layout()
-            plt.savefig(f"kan_formula_{name}.png")
+            plt.savefig(os.path.join(VIZ_DIR, f"kan_formula_{name}.png"))
             plt.close()
             
             print(f"Saved: kan_formula_{name}.png")

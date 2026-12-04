@@ -58,12 +58,6 @@ def apply_rope(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.T
 class MultiCycleAttention(nn.Module):
     """
     Multi-cycle attention с несколькими проходами внимания.
-    
-    Особенности:
-    - Temporal cycles: несколько проходов для улучшения контекста
-    - Cross-layer communication: обмен информацией между циклами
-    - Multi-stage processing: каскадная обработка
-    - Использует существующие CUDA ядра
     """
     def __init__(self, d_model: int, n_cycles: int = 3, n_heads: int = 4, 
                  degree: int = 4, max_seq_len: int = 2048):
@@ -80,7 +74,9 @@ class MultiCycleAttention(nn.Module):
         self.k_kan = FastChebyKANLayer(d_model, d_model, degree)
         self.v_kan = FastChebyKANLayer(d_model, d_model, degree)
         self.out_kan = FastChebyKANLayer(d_model, d_model, degree)
-        self.kernel_kan = FastChebyKANLayer(self.head_dim, self.head_dim, degree)
+        
+        # Для attention kernel используем identity (degree=1)
+        self.attn_kernel = FastChebyKANLayer(self.head_dim, self.head_dim, degree=1)
 
         # RoPE
         inv_freq = 1.0 / (10000 ** (torch.arange(0, self.head_dim, 2).float() / self.head_dim))
@@ -96,9 +92,13 @@ class MultiCycleAttention(nn.Module):
         B, T, C = x.shape
         
         # KAN transformation для q, k, v
-        q = self.q_kan(x).view(B, T, self.n_heads, self.head_dim).transpose(1, 2)
-        k = self.k_kan(x).view(B, T, self.n_heads, self.head_dim).transpose(1, 2)
-        v = self.v_kan(x).view(B, T, self.n_heads, self.head_dim).transpose(1, 2)
+        # Важно: после q_kan размерность меняется на d_model
+        q_temp = self.q_kan(x)  # [B, T, d_model]
+        q = q_temp.view(B, T, self.n_heads, self.head_dim).transpose(1, 2)
+        k_temp = self.k_kan(x)
+        k = k_temp.view(B, T, self.n_heads, self.head_dim).transpose(1, 2)
+        v_temp = self.v_kan(x)
+        v = v_temp.view(B, T, self.n_heads, self.head_dim).transpose(1, 2)
 
         # RoPE
         cos = self.cos_cached[:, :, :T, :]
@@ -112,9 +112,9 @@ class MultiCycleAttention(nn.Module):
         q = apply_rope(q, cos, sin)
         k = apply_rope(k, cos, sin)
 
-        # Обучаемое положительное ядро
-        q_feat = F.silu(self.kernel_kan(q)) + 1.0
-        k_feat = F.silu(self.kernel_kan(k)) + 1.0
+        # Обучаемое положительное ядро для attention
+        q_feat = F.silu(self.attn_kernel(q)) + 1.0
+        k_feat = F.silu(self.attn_kernel(k)) + 1.0
 
         # Линейное внимание
         kv = torch.einsum("bhtd,bhtm->bhtdm", k_feat, v)
@@ -142,7 +142,10 @@ class MultiCycleAttention(nn.Module):
             
             # Обновляем cycle buffer для следующего цикла
             with torch.no_grad():
-                self.cycle_buffer[:, :T].copy_(cycle_out.mean(dim=1, keepdim=True))
+                # cycle_out: [B, T, C], mean: [B, C]
+                # cycle_buffer: [max_seq_len, d_model]
+                buf = cycle_out.mean(dim=1)  # [B, C]
+                self.cycle_buffer[:T, :] = buf.squeeze(0)  # [T, C] = [B, C]
 
         # Aggregate cycle outputs
         cycle_out = torch.stack(cycle_outputs, dim=1)
@@ -162,7 +165,7 @@ class ChebyCodeBlock(nn.Module):
     def __init__(self, d_model: int, n_heads: int, n_cycles: int = 3, degree: int = 4):
         super().__init__()
         self.norm1 = nn.RMSNorm(d_model)
-        self.attn = MultiCycleAttention(d_model, n_heads, n_cycles, degree)
+        self.attn = MultiCycleAttention(d_model, n_cycles, n_heads, degree)
         self.norm2 = nn.RMSNorm(d_model)
         self.ffn_in = FastChebyKANLayer(d_model, d_model * 2, degree)
         self.ffn_out = FastChebyKANLayer(d_model * 2, d_model, degree)
@@ -181,13 +184,6 @@ class ChebyCodeBlock(nn.Module):
 class PyCodeChebyKAN(nn.Module):
     """
     KAN-Transformer с multi-cycle attention.
-    
-    Параметры:
-    - d_model: размерность модели (256)
-    - n_layers: количество блоков (6)
-    - n_heads: количество голов attention (4)
-    - degree: степень полинома Чебышева (3)
-    - n_cycles: количество циклов attention (3)
     """
     def __init__(self, vocab_size: int = 4096, d_model: int = 256, 
                  n_layers: int = 6, n_heads: int = 4, degree: int = 3,
@@ -252,7 +248,7 @@ def generate(model, prompt, max_new_tokens=50, device='cuda'):
     model.eval()
     
     from tokenizers import Tokenizer
-    tok = Tokenizer.from_file('py_kan_tok.json')
+    tok = Tokenizer.from_file('data/py_kan_tok.json')
     prompt_ids = tok.encode(prompt).ids
     
     with torch.no_grad():
@@ -294,7 +290,7 @@ if __name__ == "__main__":
     # Загружаем веса
     if torch.cuda.is_available():
         model = model.to('cuda')
-        weights = torch.load('cheby_pycode_1050ti.pt', map_location='cpu', weights_only=True)
+        weights = torch.load('checkpoints/cheby_pycode_1050ti.pt', map_location='cpu', weights_only=True)
         model.load_state_dict(weights)
         model = model.eval()
         

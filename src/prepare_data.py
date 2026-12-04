@@ -6,7 +6,7 @@ from datasets import load_dataset
 login(token="***REMOVED***")
 
 # ***REMOVED***
-def collect_ml_code(output_file="ml_dataset.txt", target_size_mb=60):
+def collect_ml_code(output_file="data/ml_dataset.txt", target_size_mb=60):
     print("Подключаемся к потоку данных HuggingFace (формат Parquet)...")
 
     # Используем современный датасет в формате Parquet без legacy-скриптов
