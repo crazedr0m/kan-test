@@ -1,0 +1,31 @@
+# Конфигурация обучения KAN-Transformer
+# Можно менять без редактирования кода
+
+model:
+  vocab_size: 8192
+  d_model: 512
+  n_layers: 12
+  n_heads: 8
+  degree: 3
+  use_compile: false  # torch.compile — отключён (конфликтует с grad accum)
+
+training:
+  seq_len: 384
+  batch_size: 4        # Было 2 — увеличено (VRAM хватает)
+  grad_accum: 4        # Было 8 — уменьшено (effective batch = 16, как было)
+  epochs: 10
+  lr: 3.0e-4
+  weight_decay: 0.05
+  lr_min: 1.0e-5       # Минимальный LR для CosineAnnealing
+  clip_grad_norm: 1.0
+  amp_dtype: "bfloat16"  # bfloat16 или float32
+
+data:
+  data_dir: "data"
+  dataset: "ml_dataset.txt"
+  tokenizer: "py_kan_tok.json"
+
+checkpoint:
+  dir: "checkpoints"
+  save_every: 1000     # Шагов между сохранениями
+  name: "cheby_pycode_1050ti"
