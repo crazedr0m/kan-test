@@ -6,8 +6,10 @@ from torch.utils.data import Dataset, DataLoader
 from tokenizers import Tokenizer
 from model import PyCodeChebyKAN
 import os
+import sys
 
 # Конфигурация
+os.environ["TRITON_DEFAULT_FP_FUSION"] = "1"
 DATA_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'data')
 CKPT_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'checkpoints')
 
@@ -25,10 +27,12 @@ class CodeDataset(Dataset):
         with open(text_path, "r", encoding="utf-8") as f:
             text = f.read()
         print("Токенизация датасета...")
+        sys.stdout.flush()
         ids = tok.encode(text).ids
         n_chunks = len(ids) // (seq_len + 1)
         self.data = torch.tensor(ids[:n_chunks * (seq_len + 1)], dtype=torch.long).view(n_chunks, seq_len + 1)
         print(f"Всего обучающих блоков: {len(self.data)}")
+        sys.stdout.flush()
 
     def __len__(self):
         return len(self.data)
@@ -52,36 +56,45 @@ def generate_sample(model, tok, prompt="import torch\nimport torch.nn as nn\n\nc
     print("\n--- Пример генерации ---")
     print(tok.decode(x[0].tolist()))
     print("-------------------------\n")
+    sys.stdout.flush()
     model.train()
 
 
 def main():
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    print(f"Device: {device}")
+    sys.stdout.flush()
+
     tok = Tokenizer.from_file(os.path.join(DATA_DIR, "py_kan_tok.json"))
     dataset = CodeDataset(os.path.join(DATA_DIR, "ml_dataset.txt"), os.path.join(DATA_DIR, "py_kan_tok.json"))
 
-    loader = DataLoader(dataset, batch_size=BATCH_SIZE, shuffle=True, drop_last=True, num_workers=2, pin_memory=True)
+    # Без num_workers (избегаем deadlock'ов)
+    loader = DataLoader(dataset, batch_size=BATCH_SIZE, shuffle=True, drop_last=True)
 
     # Модель: d_model=512, n_layers=12, n_heads=8, vocab=8192
     model = PyCodeChebyKAN(vocab_size=8192, d_model=512, n_layers=12, n_heads=8, degree=3).to(device)
 
     total_params = sum(p.numel() for p in model.parameters())
     print(f"Модель создана: {total_params:,} параметров ({total_params/1e6:.1f}M)")
+    sys.stdout.flush()
 
     optimizer = torch.optim.AdamW(model.parameters(), lr=LR, weight_decay=WEIGHT_DECAY)
-    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=len(loader) * EPOCHS // GRAD_ACCUM, eta_min=1e-5)
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
+        optimizer, T_max=len(loader) * EPOCHS // GRAD_ACCUM, eta_min=1e-5
+    )
 
     optimizer.zero_grad()
 
     print(f"Начинаем обучение на {torch.cuda.get_device_name(0)}")
     print(f"Batch: {BATCH_SIZE}, Grad Accum: {GRAD_ACCUM}, Epochs: {EPOCHS}")
+    sys.stdout.flush()
 
     for epoch in range(EPOCHS):
         for step, (x, y) in enumerate(loader):
-            x, y = x.to(device, non_blocking=True), y.to(device, non_blocking=True)
+            x, y = x.to(device), y.to(device)
 
-            with torch.amp.autocast('cuda', dtype=torch.bfloat16):
-                _, loss = model(x, targets=y)
+            # fp32 (без autocast — KAN слои стабильнее)
+            _, loss = model(x, targets=y)
 
             (loss / GRAD_ACCUM).backward()
 
@@ -95,17 +108,20 @@ def main():
                 current_lr = scheduler.get_last_lr()[0]
                 print(f"Эпоха {epoch+1}/{EPOCHS} | Шаг {step}/{len(loader)} | "
                       f"Loss: {loss.item():.4f} | LR: {current_lr:.2e}")
+                sys.stdout.flush()
 
             if step > 0 and step % 1000 == 0:
                 generate_sample(model, tok, device=device)
                 ckpt_path = os.path.join(CKPT_DIR, "cheby_pycode_1050ti.pt")
                 torch.save(model.state_dict(), ckpt_path)
                 print(f"  Чекпоинт сохранён: {ckpt_path}")
+                sys.stdout.flush()
 
         # Сохраняем в конце эпохи
         ckpt_path = os.path.join(CKPT_DIR, f"cheby_pycode_1050ti_epoch{epoch+1}.pt")
         torch.save(model.state_dict(), ckpt_path)
         print(f"  Чекпоинт эпохи: {ckpt_path}")
+        sys.stdout.flush()
 
     # Финальный чекпоинт
     final_ckpt = os.path.join(CKPT_DIR, "cheby_pycode_1050ti.pt")

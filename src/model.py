@@ -4,19 +4,20 @@ import torch.nn.functional as F
 from torch.utils.checkpoint import checkpoint
 import math
 
-# Экспериментальный Triton kernel (точный, но медленнее cuBLAS)
-# Используется только для бенчмарков и отладки
+# Triton elementwise fusion для KAN слоёв
 try:
-    from kernels import triton_cheby_kan
-    HAS_TRITON_KERNEL = True
+    from kernels import triton_fast_kan
+    HAS_TRITON = True
 except ImportError:
-    HAS_TRITON_KERNEL = False
+    HAS_TRITON = False
 
 
 class FastChebyKANLayer(nn.Module):
     """
     KAN слой на полиномах Чебышева.
-    Стандартный PyTorch путь (cuBLAS) — оптимален для d_model=512.
+    
+    С Triton: fused tanh + Chebyshev (elementwise) + cuBLAS matmul.
+    Без Triton: стандартный PyTorch.
     """
     def __init__(self, in_features: int, out_features: int, degree: int = 3):
         super().__init__()
@@ -32,18 +33,19 @@ class FastChebyKANLayer(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         orig_shape = x.shape
-        x_tanh = torch.tanh(x.reshape(-1, self.in_features))
+        x_flat = x.reshape(-1, self.in_features)
 
-        # Полиномы Чебышева T_0..T_d
-        cheby = [torch.ones_like(x_tanh), x_tanh]
-        for _ in range(2, self.degree + 1):
-            cheby.append(2.0 * x_tanh * cheby[-1] - cheby[-2])
+        if HAS_TRITON and x.is_cuda:
+            out = triton_fast_kan(x_flat, self.weight, self.degree)
+        else:
+            # Стандартный путь (CPU или нет Triton)
+            x_tanh = torch.tanh(x_flat)
+            cheby = [torch.ones_like(x_tanh), x_tanh]
+            for _ in range(2, self.degree + 1):
+                cheby.append(2.0 * x_tanh * cheby[-1] - cheby[-2])
+            cheby_flat = torch.cat(cheby, dim=-1)
+            out = cheby_flat @ self.weight.T
 
-        # cheby_flat: [N, in_features * (degree+1)]
-        # weight:     [out_features, in_features * (degree+1)]
-        # out:        [N, out_features]
-        cheby_flat = torch.cat(cheby, dim=-1)
-        out = cheby_flat @ self.weight.T
         return out.reshape(*orig_shape[:-1], self.out_features)
 
 
@@ -129,15 +131,9 @@ class PyCodeChebyKAN(nn.Module):
         self.lm_head = FastChebyKANLayer(d_model, vocab_size, degree)
         self.use_checkpoint = True  # Экономит до 50% VRAM
 
-        # torch.compile — автоматическое fusion операций
+        # torch.compile — отключён (конфликтует с gradient accumulation)
+        # Используем gradient checkpointing для экономии VRAM
         self._compiled = False
-        if use_compile and torch.cuda.is_available():
-            try:
-                self.forward = torch.compile(self.forward, mode="reduce-overhead")
-                self._compiled = True
-                print(f"  [PyCodeChebyKAN] torch.compile включён (mode=reduce-overhead)")
-            except Exception as e:
-                print(f"  [PyCodeChebyKAN] torch.compile недоступен: {e}")
 
     def forward(self, idx: torch.Tensor, targets: torch.Tensor = None):
         x = self.emb(idx)

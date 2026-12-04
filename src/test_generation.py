@@ -4,6 +4,8 @@
 """
 import sys
 sys.path.insert(0, 'src')
+import os
+os.environ["TRITON_DEFAULT_FP_FUSION"] = "1"
 import torch
 from model_final_fixed import PyCodeChebyKAN
 from model import PyCodeChebyKAN as PyCodeChebyKANBase

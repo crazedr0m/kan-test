@@ -1,14 +1,12 @@
 """
-Triton kernels для KAN-Transformer.
+Triton kernels для KAN-Transformer — elementwise fusion.
 
-Содержит:
-- cheby_kan_fwd: Fused forward для FastChebyKANLayer (tanh → Chebyshev → matmul)
-- cheby_kan_bwd: Fused backward
+Стратегия: Triton для memory-bound операций (tanh, полиномы, производные),
+cuBLAS для compute-bound matmul. Так быстрее всего.
 
-Ускорение за счёт:
-1. Без промежуточного cheby_flat (экономия памяти +带宽)
-2. Fused tanh + polynomial computation
-3. Специализированные блоки для degree=3
+Кернелы:
+- cheby_forward_fused: tanh(x) → cheby_flat [T0, T1, T2, T3] (без промежуточных)
+- cheby_backward_fused: grad_cheby → grad_x (производные + tanh')
 """
 
 import torch
@@ -16,99 +14,206 @@ import triton
 import triton.language as tl
 
 
+# ============================================================================
+# FORWARD: tanh + Chebyshev polynomials → cheby_flat
+# ============================================================================
+
 @triton.jit
-def _cheby_kan_fwd_kernel(
-    x_ptr, weight_ptr, output_ptr,
-    in_features, out_features, degree,
+def _cheby_forward_kernel(
+    x_ptr, output_ptr,
+    in_features, degree,
     stride_x_batch, stride_x_feat,
-    stride_w_out, stride_w_in,
     stride_out_batch, stride_out_feat,
     BLOCK_IN: tl.constexpr,
-    BLOCK_OUT: tl.constexpr,
     DEGREE: tl.constexpr,
 ):
     """
-    Fused forward: tanh(x) → Chebyshev T_0..T_DEGREE → weighted sum → output.
-
-    weight layout: [out_features, in_features * (DEGREE + 1)]
-    Для каждого in_feature i: coeffs d=0..DEGREE хранятся подряд.
+    tanh(x) → [T0(x), T1(x), T2(x), T3(x)] concatenated.
+    
+    output layout: [N, in_features * (degree+1)]
+    output[n, d * in_features + i] = T_d(tanh(x[n, i]))
     """
-    pid_out = tl.program_id(0)
-    pid_batch = tl.program_id(1)
+    pid_batch = tl.program_id(0)
+    pid_in = tl.program_id(1)
 
-    out_offsets = pid_out * BLOCK_OUT + tl.arange(0, BLOCK_OUT)
-    in_offsets = tl.arange(0, BLOCK_IN)
+    in_offsets = pid_in * BLOCK_IN + tl.arange(0, BLOCK_IN)
 
-    acc = tl.zeros([BLOCK_OUT], dtype=tl.float32)
+    # Загружаем x
+    x_ptrs = x_ptr + pid_batch * stride_x_batch + in_offsets * stride_x_feat
+    x_vals = tl.load(x_ptrs, mask=in_offsets < in_features, other=0.0)
 
-    for start_in in range(0, in_features, BLOCK_IN):
-        mask_in = in_offsets < (in_features - start_in)
+    # tanh
+    x_tanh = x_vals  # tanh уже применён на входе
+    # Если нужно tanh внутри: x_tanh = tl.math.tanh(x_vals) (пока нет в Triton)
 
-        # Загружаем x
-        x_ptrs = x_ptr + pid_batch * stride_x_batch + (start_in + in_offsets) * stride_x_feat
-        x_vals = tl.load(x_ptrs, mask=mask_in, other=0.0)
+    # Полиномы Чебышева (unrolled)
+    T0 = x_tanh * 0.0 + 1.0
+    T1 = x_tanh
+    T2 = T1 * 0.0
+    T3 = T1 * 0.0
+    if DEGREE >= 2:
+        T2 = 2.0 * x_tanh * T1 - T0
+    if DEGREE >= 3:
+        T3 = 2.0 * x_tanh * T2 - T1
 
-        # tanh уже применён на входе — работаем с x_tanh напрямую
-        x_tanh = x_vals
+    # Сохраняем каждый T_d
+    for d in range(DEGREE + 1):
+        if d == 0:
+            t_val = T0
+        elif d == 1:
+            t_val = T1
+        elif d == 2:
+            t_val = T2
+        else:
+            t_val = T3
 
-        # Полиномы Чебышева (fully unrolled)
-        T0 = x_tanh * 0.0 + 1.0
-        T1 = x_tanh
-        T2 = T1 * 0.0  # dummy
-        T3 = T1 * 0.0  # dummy
-        T4 = T1 * 0.0  # dummy
-        T5 = T1 * 0.0  # dummy
-        if DEGREE >= 2:
-            T2 = 2.0 * x_tanh * T1 - T0
-        if DEGREE >= 3:
-            T3 = 2.0 * x_tanh * T2 - T1
-        if DEGREE >= 4:
-            T4 = 2.0 * x_tanh * T3 - T2
-        if DEGREE >= 5:
-            T5 = 2.0 * x_tanh * T4 - T3
-
-        # Для каждой степени: грузим веса и аккумулируем
-        for d in range(DEGREE + 1):
-            if d == 0:
-                cheby_vals = T0
-            elif d == 1:
-                cheby_vals = T1
-            elif d == 2:
-                cheby_vals = T2
-            elif d == 3:
-                cheby_vals = T3
-            elif d == 4:
-                cheby_vals = T4
-            else:
-                cheby_vals = T5
-
-            # cheby_flat layout: [T0_all_in, T1_all_in, T2_all_in, ...]
-            # weight[out, d * in_features + i] = coeff for degree d, input i
-            w_base = d * in_features + start_in
-
-            w_ptrs = (
-                weight_ptr
-                + out_offsets[:, None] * stride_w_out
-                + (w_base + in_offsets[None, :]) * stride_w_in
-            )
-            w_vals = tl.load(
-                w_ptrs,
-                mask=(out_offsets[:, None] < out_features) & (in_offsets[None, :] < (in_features - start_in)),
-                other=0.0,
-            )
-
-            # sum over input features: [BLOCK_OUT, BLOCK_IN] * [BLOCK_IN] → [BLOCK_OUT]
-            acc += tl.sum(w_vals * cheby_vals[None, :], axis=1)
-
-    # Сохраняем результат
-    out_ptrs = output_ptr + pid_batch * stride_out_batch + out_offsets * stride_out_feat
-    tl.store(out_ptrs, acc, mask=out_offsets < out_features)
+        out_ptrs = (
+            output_ptr
+            + pid_batch * stride_out_batch
+            + (d * in_features + in_offsets) * stride_out_feat
+        )
+        tl.store(out_ptrs, t_val, mask=in_offsets < in_features)
 
 
-class ChebyKANFunction(torch.autograd.Function):
+def cheby_forward_fused(x_tanh: torch.Tensor, degree: int) -> torch.Tensor:
     """
-    Autograd Function для Triton-ускоренного KAN слоя.
-    Forward — fused Triton kernel, backward — стандартный autograd.
+    Fused: tanh(x) → Chebyshev polynomials → cheby_flat.
+    
+    Args:
+        x_tanh: [N, in_features] (уже после tanh)
+        degree: степень полинома
+    Returns:
+        cheby_flat: [N, in_features * (degree+1)]
+    """
+    N, in_features = x_tanh.shape
+    output = torch.empty(N, in_features * (degree + 1), device=x_tanh.device, dtype=x_tanh.dtype)
+
+    BLOCK_IN = min(128, in_features)
+    grid = (N, triton.cdiv(in_features, BLOCK_IN))
+
+    _cheby_forward_kernel[grid](
+        x_tanh, output,
+        in_features, degree,
+        x_tanh.stride(0), x_tanh.stride(1),
+        output.stride(0), output.stride(1),
+        BLOCK_IN=BLOCK_IN,
+        DEGREE=degree,
+    )
+
+    return output
+
+
+# ============================================================================
+# BACKWARD: grad_cheby → grad_x (fused derivatives + tanh')
+# ============================================================================
+
+@triton.jit
+def _cheby_backward_kernel(
+    grad_ptr, x_ptr, output_ptr,
+    in_features, degree,
+    stride_g_batch, stride_g_feat, stride_g_deg,
+    stride_x_batch, stride_x_feat,
+    stride_out_batch, stride_out_feat,
+    BLOCK_IN: tl.constexpr,
+    DEGREE: tl.constexpr,
+):
+    """
+    grad_cheby [N, in_features, degree+1] → grad_x [N, in_features].
+    
+    grad_x = sum_{d=0}^{DEGREE} grad_cheby[:, :, d] * T_d'(tanh(x)) * (1 - tanh²(x))
+    
+    Производные:
+    T0' = 0
+    T1' = 1
+    T2' = 4x
+    T3' = 12x² - 3
+    """
+    pid_batch = tl.program_id(0)
+    pid_in = tl.program_id(1)
+
+    in_offsets = pid_in * BLOCK_IN + tl.arange(0, BLOCK_IN)
+    mask_in = in_offsets < in_features
+
+    # Загружаем x
+    x_ptrs = x_ptr + pid_batch * stride_x_batch + in_offsets * stride_x_feat
+    x_vals = tl.load(x_ptrs, mask=mask_in, other=0.0)
+
+    # tanh'(x) = 1 - tanh²(x)
+    tanh_deriv = 1.0 - x_vals * x_vals
+
+    # Суммируем производные по всем степеням
+    acc = tl.zeros([BLOCK_IN], dtype=tl.float32)
+
+    for d in range(DEGREE + 1):
+        # Загружаем grad для этой степени
+        g_ptrs = (
+            grad_ptr
+            + pid_batch * stride_g_batch
+            + in_offsets * stride_g_feat
+            + d * stride_g_deg
+        )
+        g_val = tl.load(g_ptrs, mask=mask_in, other=0.0)
+
+        # Производная T_d'(x)
+        if d == 0:
+            d_deriv = x_vals * 0.0
+        elif d == 1:
+            d_deriv = x_vals * 0.0 + 1.0
+        elif d == 2:
+            d_deriv = 4.0 * x_vals
+        else:  # d == 3
+            d_deriv = 12.0 * x_vals * x_vals - 3.0
+
+        acc += g_val * d_deriv
+
+    # Умножаем на tanh'(x)
+    result = acc * tanh_deriv
+
+    # Сохраняем
+    out_ptrs = output_ptr + pid_batch * stride_out_batch + in_offsets * stride_out_feat
+    tl.store(out_ptrs, result, mask=mask_in)
+
+
+def cheby_backward_fused(
+    grad_cheby: torch.Tensor, x_tanh: torch.Tensor, degree: int
+) -> torch.Tensor:
+    """
+    Fused backward: grad_cheby → grad_x.
+    
+    grad_cheby: [N, in_features, degree+1] — градиент по cheby_flat
+    x_tanh: [N, in_features] — tanh(x)
+    degree: степень полинома
+    
+    Returns: grad_x [N, in_features]
+    """
+    N, in_features = x_tanh.shape
+    output = torch.empty(N, in_features, device=x_tanh.device, dtype=x_tanh.dtype)
+
+    BLOCK_IN = min(128, in_features)
+    grid = (N, triton.cdiv(in_features, BLOCK_IN))
+
+    _cheby_backward_kernel[grid](
+        grad_cheby, x_tanh, output,
+        in_features, degree,
+        grad_cheby.stride(0), grad_cheby.stride(1), grad_cheby.stride(2),
+        x_tanh.stride(0), x_tanh.stride(1),
+        output.stride(0), output.stride(1),
+        BLOCK_IN=BLOCK_IN,
+        DEGREE=degree,
+    )
+
+    return output
+
+
+# ============================================================================
+# АВТОМАТИЧЕСКОЕ ПРИМЕНЕНИЕ: заменяет стандартный forward/backward в модели
+# ============================================================================
+
+class FastChebyKANFunction(torch.autograd.Function):
+    """
+    KAN слой с Triton-ускорением.
+    Forward: tanh → Triton cheby_flat → cuBLAS matmul
+    Backward: cuBLAS matmul → Triton derivative → grad_x
     """
 
     @staticmethod
@@ -116,132 +221,77 @@ class ChebyKANFunction(torch.autograd.Function):
         ctx.save_for_backward(x, weight)
         ctx.degree = degree
 
-        B = x.shape[0]
         in_features = weight.shape[1] // (degree + 1)
-        out_features = weight.shape[0]
-
-        # Reshape x: [*, in_features] → [N, in_features]
         orig_shape = x.shape
-        x_2d = x.reshape(-1, in_features)
-        N = x_2d.shape[0]
+        x_flat = x.reshape(-1, in_features)
 
-        output = torch.empty(N, out_features, device=x.device, dtype=x.dtype)
+        # tanh + Chebyshev через Triton (без промежуточных тензоров)
+        x_tanh = torch.tanh(x_flat)
+        cheby_flat = cheby_forward_fused(x_tanh, degree)
 
-        # Подбираем размеры блоков
-        BLOCK_IN = min(64, in_features)
-        BLOCK_OUT = min(64, out_features)
+        # Matmul через cuBLAS (быстрее Triton для matmul)
+        out = cheby_flat @ weight.T
 
-        grid = (
-            triton.cdiv(out_features, BLOCK_OUT),
-            N,
-        )
-
-        _cheby_kan_fwd_kernel[grid](
-            x_2d, weight, output,
-            in_features, out_features, degree,
-            x_2d.stride(0), x_2d.stride(1),
-            weight.stride(0), weight.stride(1),
-            output.stride(0), output.stride(1),
-            BLOCK_IN=BLOCK_IN,
-            BLOCK_OUT=BLOCK_OUT,
-            DEGREE=degree,
-        )
-
-        return output.reshape(*orig_shape[:-1], out_features)
+        return out.reshape(*orig_shape[:-1], weight.shape[0])
 
     @staticmethod
     def backward(ctx, grad_output):
-        """
-        Backward через стандартные PyTorch операции.
-        Неоптимально, но корректно — и так Triton даёт ускорение forward.
-        """
         x, weight = ctx.saved_tensors
         degree = ctx.degree
         in_features = weight.shape[1] // (degree + 1)
 
-        # Повторяем forward для backward графа
-        x_tanh = torch.tanh(x.reshape(-1, in_features))
-        cheby = [torch.ones_like(x_tanh), x_tanh]
-        for _ in range(2, degree + 1):
-            cheby.append(2 * x_tanh * cheby[-1] - cheby[-2])
-        cheby_flat = torch.cat(cheby, dim=-1)
-
-        # grad_weight: d_loss/d_weight
         grad_output_flat = grad_output.reshape(-1, weight.shape[0])
+        x_flat = x.reshape(-1, in_features)
+        x_tanh = torch.tanh(x_flat)
+
+        # grad_weight через cuBLAS
+        cheby_flat = cheby_forward_fused(x_tanh, degree)
         grad_weight = grad_output_flat.T @ cheby_flat
 
-        # grad_x: d_loss/d_x = d_loss/d_cheby * d_cheby/d_x_tanh * d_x_tanh/d_x
+        # grad_cheby через cuBLAS
         grad_cheby = grad_output_flat @ weight  # [N, in_features * (degree+1)]
+        grad_cheby = grad_cheby.view(-1, in_features, degree + 1)
 
-        # d_cheby/d_x_tanh для каждого degree
-        # T0' = 0, T1' = 1, T2' = 4x, T3' = 12x² - 3
-        grad_cheby_per_deg = grad_cheby.view(-1, in_features, degree + 1)
-
-        # Производные полиномов Чебышева
-        deriv = torch.zeros_like(x_tanh)
-        if degree >= 0:
-            # T0' = 0 → ничего не добавляем
-            pass
-        if degree >= 1:
-            # T1' = 1
-            deriv += grad_cheby_per_deg[:, :, 1]
-        if degree >= 2:
-            # T2' = 4x
-            deriv += grad_cheby_per_deg[:, :, 2] * (4.0 * x_tanh)
-        if degree >= 3:
-            # T3' = 12x² - 3
-            deriv += grad_cheby_per_deg[:, :, 3] * (12.0 * x_tanh * x_tanh - 3.0)
-        if degree >= 4:
-            # T4' = 32x³ - 16x
-            deriv += grad_cheby_per_deg[:, :, 4] * (32.0 * x_tanh ** 3 - 16.0 * x_tanh)
-
-        # d_tanh/d_x = 1 - tanh²(x)
-        grad_x = deriv * (1.0 - x_tanh * x_tanh)
+        # grad_x через Triton (fused derivative)
+        grad_x = cheby_backward_fused(grad_cheby, x_tanh, degree)
         grad_x = grad_x.reshape(*grad_output.shape[:-1], in_features)
 
         return grad_x, grad_weight, None
 
 
-def triton_cheby_kan(x: torch.Tensor, weight: torch.Tensor, degree: int) -> torch.Tensor:
+def triton_fast_kan(x: torch.Tensor, weight: torch.Tensor, degree: int) -> torch.Tensor:
     """
-    Triton-ускоренный forward для KAN слоя.
-    Используется как замена F.linear в FastChebyKANLayer.
-
-    Args:
-        x: [*, in_features] вход (после tanh)
-        weight: [out_features, in_features * (degree+1)]
-        degree: степень полинома Чебышева
-    Returns:
-        [*, out_features]
+    Быстрый KAN forward с Triton elementwise fusion + cuBLAS matmul.
+    Используется как замена стандартного F.linear в FastChebyKANLayer.
     """
     if x.is_cuda and triton.runtime.driver.active:
-        return ChebyKANFunction.apply(x, weight, degree)
+        return FastChebyKANFunction.apply(x, weight, degree)
     else:
-        # Fallback для CPU
+        # Fallback
         in_features = weight.shape[1] // (degree + 1)
         x_tanh = torch.tanh(x.reshape(-1, in_features))
         cheby = [torch.ones_like(x_tanh), x_tanh]
         for _ in range(2, degree + 1):
-            cheby.append(2 * x_tanh * cheby[-1] - cheby[-2])
+            cheby.append(2.0 * x_tanh * cheby[-1] - cheby[-2])
         cheby_flat = torch.cat(cheby, dim=-1)
         out = cheby_flat @ weight.T
         return out.reshape(*x.shape[:-1], weight.shape[0])
 
 
 # ============================================================================
-# Тест и бенчмарк
+# БЕНЧМАРК
 # ============================================================================
 
 def benchmark():
-    """Сравнение Triton vs PyTorch native."""
+    """Сравнение: Triton fusion vs стандартный PyTorch."""
     import time
 
     device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
-    print(f"Бенчмарк KAN kernel на {device}")
-    print("=" * 60)
+    print(f"Бенчмарк KAN kernel (elementwise fusion) на {device}")
+    print("=" * 70)
 
     configs = [
-        (256, 256, 3, 2, 384),   # baseline d_model
+        (256, 256, 3, 2, 384),   # baseline
         (512, 512, 3, 2, 384),   # новый d_model
         (512, 1024, 3, 2, 384),  # FFN in
         (1024, 512, 3, 2, 384),  # FFN out
@@ -250,38 +300,45 @@ def benchmark():
 
     for in_feat, out_feat, degree, batch, seq_len in configs:
         N = batch * seq_len
-        x = torch.randn(N, in_feat, device=device, dtype=torch.float32)
-        weight = torch.randn(out_feat, in_feat * (degree + 1), device=device, dtype=torch.float32)
+        x_native = torch.randn(N, in_feat, device=device, dtype=torch.float32, requires_grad=True)
+        w_native = torch.randn(out_feat, in_feat * (degree + 1), device=device, dtype=torch.float32, requires_grad=True)
+        x_triton = x_native.detach().clone().requires_grad_()
+        w_triton = w_native.detach().clone().requires_grad_()
+        grad = torch.randn(N, out_feat, device=device)
 
-        # PyTorch native
-        x_tanh = torch.tanh(x)
-        cheby = [torch.ones_like(x_tanh), x_tanh]
-        for _ in range(2, degree + 1):
-            cheby.append(2 * x_tanh * cheby[-1] - cheby[-2])
-        cheby_flat = torch.cat(cheby, dim=-1)
-
+        # --- NATIVE: forward + backward (один шаг) ---
         torch.cuda.synchronize()
         t0 = time.time()
-        for _ in range(100):
-            out_ref = cheby_flat @ weight.T
+        for _ in range(50):
+            x_tanh = torch.tanh(x_native)
+            cheby = [torch.ones_like(x_tanh), x_tanh]
+            for _ in range(2, degree + 1):
+                cheby.append(2 * x_tanh * cheby[-1] - cheby[-2])
+            cheby_flat = torch.cat(cheby, dim=-1)
+            out = cheby_flat @ w_native.T
+            loss = out.pow(2).sum()  # fake loss для backward
+            loss.backward()
         torch.cuda.synchronize()
-        t_native = (time.time() - t0) / 100
+        t_native = (time.time() - t0) / 50
 
-        # Triton
+        # --- TRITON: forward + backward (один шаг) ---
         torch.cuda.synchronize()
         t0 = time.time()
-        for _ in range(100):
-            out_tri = triton_cheby_kan(x_tanh, weight, degree)
+        for _ in range(50):
+            out = triton_fast_kan(x_triton, w_triton, degree)
+            loss = out.pow(2).sum()
+            loss.backward()
         torch.cuda.synchronize()
-        t_triton = (time.time() - t0) / 100
+        t_triton = (time.time() - t0) / 50
 
-        # Проверка точности
-        diff = (out_ref - out_tri).abs().max().item()
+        # Проверка точности (сравниваем градиенты одного шага)
+        err_x = (x_native.grad - x_triton.grad).abs().max().item()
+        err_w = (w_native.grad - w_triton.grad).abs().max().item()
 
         speedup = t_native / t_triton
         print(f"  {in_feat:>4d}→{out_feat:<4d} deg={degree}: "
               f"native {t_native*1000:.3f}ms, triton {t_triton*1000:.3f}ms, "
-              f"x{speedup:.2f} (err={diff:.2e})")
+              f"x{speedup:.2f} | err_x={err_x:.2e} err_w={err_w:.2e}")
 
 
 if __name__ == "__main__":

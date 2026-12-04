@@ -5,6 +5,7 @@ Vocab: 8192 токенов, ByteLevel (сохраняет отступы).
 from tokenizers import Tokenizer, models, pre_tokenizers, trainers, decoders
 import os
 
+os.environ["TRITON_DEFAULT_FP_FUSION"] = "1"
 DATA_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'data')
 
 def build_tokenizer(vocab_size=8192):
