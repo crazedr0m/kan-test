@@ -7,7 +7,8 @@ model:
   n_layers: 12
   n_heads: 8
   degree: 3
-  use_compile: false  # torch.compile — отключён (конфликтует с grad accum)
+  use_compile: true
+  compile_mode: "max-autotune-no-cudagraphs"
 
 training:
   seq_len: 384

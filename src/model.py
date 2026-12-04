@@ -131,9 +131,18 @@ class PyCodeChebyKAN(nn.Module):
         self.lm_head = FastChebyKANLayer(d_model, vocab_size, degree)
         self.use_checkpoint = True  # Экономит до 50% VRAM
 
-        # torch.compile — отключён (конфликтует с gradient accumulation)
-        # Используем gradient checkpointing для экономии VRAM
+        # torch.compile — max-autotune без CUDAGraphs (не конфликтует с grad accum)
         self._compiled = False
+        if use_compile and torch.cuda.is_available():
+            try:
+                self.forward = torch.compile(
+                    self.forward,
+                    mode="max-autotune-no-cudagraphs",
+                )
+                self._compiled = True
+                print(f"  [PyCodeChebyKAN] torch.compile включён (mode=max-autotune-no-cudagraphs)")
+            except Exception as e:
+                print(f"  [PyCodeChebyKAN] torch.compile недоступен: {e}")
 
     def forward(self, idx: torch.Tensor, targets: torch.Tensor = None):
         x = self.emb(idx)

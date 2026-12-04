@@ -240,23 +240,24 @@ class FastChebyKANFunction(torch.autograd.Function):
         degree = ctx.degree
         in_features = weight.shape[1] // (degree + 1)
 
-        grad_output_flat = grad_output.reshape(-1, weight.shape[0])
-        x_flat = x.reshape(-1, in_features)
-        x_tanh = torch.tanh(x_flat)
+        # Каст в float32 для стабильности (поддерживает bfloat16 на входе)
+        grad_output_f32 = grad_output.reshape(-1, weight.shape[0]).to(torch.float32)
+        x_f32 = x.reshape(-1, in_features).to(torch.float32)
+        x_tanh = torch.tanh(x_f32)
 
         # grad_weight через cuBLAS
         cheby_flat = cheby_forward_fused(x_tanh, degree)
-        grad_weight = grad_output_flat.T @ cheby_flat
+        grad_weight = grad_output_f32.T @ cheby_flat
 
         # grad_cheby через cuBLAS
-        grad_cheby = grad_output_flat @ weight  # [N, in_features * (degree+1)]
+        grad_cheby = grad_output_f32 @ weight  # [N, in_features * (degree+1)]
         grad_cheby = grad_cheby.view(-1, in_features, degree + 1)
 
         # grad_x через Triton (fused derivative)
         grad_x = cheby_backward_fused(grad_cheby, x_tanh, degree)
         grad_x = grad_x.reshape(*grad_output.shape[:-1], in_features)
 
-        return grad_x, grad_weight, None
+        return grad_x, grad_weight.to(weight.dtype), None
 
 
 def triton_fast_kan(x: torch.Tensor, weight: torch.Tensor, degree: int) -> torch.Tensor:
