@@ -483,19 +483,53 @@ def visualize_kan_formulas(model):
 # ============================================================================
 
 if __name__ == "__main__":
-    print("KAN Мониторинг и визуализация")
+    print("KAN Мониторинг и визуализация (122M)")
     print("=" * 50)
-    
-    # Загружаем модель из model_final_fixed
+
     sys.path.insert(0, 'src')
-    from model_final_fixed import PyCodeChebyKAN, FastChebyKANLayer, MultiCycleAttention
-    
+    from model_mc import PyCodeChebyKAN, FastChebyKANLayer, MultiCycleAttention
+
     model = PyCodeChebyKAN(
-        vocab_size=4096,
-        d_model=256,
-        n_layers=6,
-        n_heads=4,
+        vocab_size=8192,
+        d_model=512,
+        n_layers=12,
+        n_heads=8,
         degree=3,
-        n_cycles=3
+        n_cycles=3,
     )
+
+    total = sum(p.numel() for p in model.parameters())
+    print(f"✓ Model: {total:,} params ({total/1e6:.1f}M)")
+
+    # Загружаем веса
+    if torch.cuda.is_available():
+        model = model.to('cuda')
+        try:
+            weights = torch.load('checkpoints/cheby_pycode_1050ti.pt',
+                               map_location='cpu', weights_only=True)
+            model.load_state_dict(weights, strict=False)
+            print(f"✓ Weights loaded ({len(weights.keys())} keys)")
+        except FileNotFoundError:
+            print("⚠ No checkpoint found, using random weights")
+    else:
+        print("Using random weights for testing")
+
+    # Мониторинг
+    monitor = KANMonitor(model)
+    formulas = monitor.get_kan_formulas()
+    for name, formula in list(formulas.items())[:5]:  # первые 5
+        print(f"  KAN layer: {name}")
+        print(f"    Degree: {formula['degree']}")
+        print(f"    d_in: {formula['in_features']}, d_out: {formula['out_features']}")
+
+    # Визуализация
+    monitor.plot_kan_polynomials()
+    monitor.visualize_attention()
+
+    # Визуализация коэффициентов
+    visualize_kan_coefficients(model)
+    analyze_cycle_information(model)
+    visualize_kan_formulas(model)
+
+    print(f"\nВсе визуализации сохранены в {VIZ_DIR}")
     
