@@ -1,78 +1,77 @@
 """
 Сбор датасета Python кода для тренировки KAN-Transformer.
-Собирает из нескольких источников HuggingFace.
+
+Источники (streaming, без ключей):
+1. transformersbook/codeparrot — 180 GB, 22M Python файлов (основной)
+2. lvwerra/codeparrot-clean — 50 GB, 5.3M файлов (запасной)
 """
 from datasets import load_dataset
 import os
+import sys
 
 DATA_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'data')
 
 
-def collect_from_stack(output_file, target_bytes, collected_bytes):
-    """Собираем Python код из bigcode/the-stack (полная версия)."""
-    print("\n📦 Источник: bigcode/the-stack (Python)...")
+def collect_from_codeparrot_full(output_path, target_bytes, collected_bytes):
+    """
+    transformersbook/codeparrot — 180 GB Python кода, 22 млн файлов.
+    """
+    print("\n📦 Источник: transformersbook/codeparrot (180 GB, 22M файлов)...")
 
-    ds = load_dataset(
-        "bigcode/the-stack",
-        data_dir="data/python",
-        split="train",
-        streaming=True,
-        trust_remote_code=True,
-    )
+    ds = load_dataset("transformersbook/codeparrot", split="train", streaming=True)
 
     files_count = 0
-    with open(output_file, "a", encoding="utf-8") as f:
+    with open(output_path, "a", encoding="utf-8") as f:
         for i, sample in enumerate(ds):
             code = sample.get("content", "")
-            if 300 < len(code) < 20000:
+            if 200 < len(code) < 30000:
                 f.write(code + "\n<eos>\n")
                 collected_bytes += len(code.encode("utf-8"))
                 files_count += 1
 
-                if files_count % 500 == 0:
+                if files_count % 2000 == 0:
                     print(f"   Файлов: {files_count} | Размер: {collected_bytes / (1024*1024):.1f} MB")
+                    sys.stdout.flush()
 
                 if collected_bytes >= target_bytes:
                     break
 
-    print(f"   → {files_count} файлов добавлено")
+    print(f"   → {files_count} файлов добавлено ({collected_bytes / (1024*1024):.1f} MB)")
     return collected_bytes
 
 
-def collect_from_code_search_net(output_file, target_bytes, collected_bytes):
-    """Собираем Python из code_search_net."""
-    print("\n📦 Источник: code_search_net (Python)...")
+def collect_from_codeparrot_clean(output_path, target_bytes, collected_bytes):
+    """
+    lvwerra/codeparrot-clean — 50 GB, 5.3M файлов.
+    """
+    print("\n📦 Источник: lvwerra/codeparrot-clean (50 GB, 5.3M файлов)...")
 
-    ds = load_dataset(
-        "code_search_net",
-        split="train",
-        streaming=True,
-        trust_remote_code=True,
-    )
+    ds = load_dataset("lvwerra/codeparrot-clean", split="train", streaming=True)
 
     files_count = 0
-    with open(output_file, "a", encoding="utf-8") as f:
-        for sample in ds:
-            code = sample.get("whole_func_string", "")
-            if 100 < len(code) < 10000:
+    with open(output_path, "a", encoding="utf-8") as f:
+        for i, sample in enumerate(ds):
+            code = sample.get("content", "")
+            if 200 < len(code) < 30000:
                 f.write(code + "\n<eos>\n")
                 collected_bytes += len(code.encode("utf-8"))
                 files_count += 1
 
-                if files_count % 500 == 0:
+                if files_count % 2000 == 0:
                     print(f"   Файлов: {files_count} | Размер: {collected_bytes / (1024*1024):.1f} MB")
+                    sys.stdout.flush()
 
                 if collected_bytes >= target_bytes:
                     break
 
-    print(f"   → {files_count} функций добавлено")
+    print(f"   → {files_count} файлов добавлено ({collected_bytes / (1024*1024):.1f} MB)")
     return collected_bytes
 
 
-def collect_ml_code(output_file="data/ml_dataset.txt", target_size_mb=200):
-    output_path = os.path.join(DATA_DIR, output_file.replace("data/", ""))
+def collect_ml_code(target_size_mb=200):
+    output_path = os.path.join(DATA_DIR, "ml_dataset.txt")
 
-    # Удаляем старый файл, начинаем с нуля
+    # Удаляем старый файл
     if os.path.exists(output_path):
         os.remove(output_path)
         print(f"🗑 Удалён старый {output_path}")
@@ -82,13 +81,13 @@ def collect_ml_code(output_file="data/ml_dataset.txt", target_size_mb=200):
 
     print(f"🎯 Цель: {target_size_mb} MB Python кода\n")
 
-    # Источник 1: bigcode/the-stack (полный, Python)
+    # Источник 1: transformersbook/codeparrot (180 GB)
     if collected_bytes < target_bytes:
-        collected_bytes = collect_from_stack(output_path, target_bytes, collected_bytes)
+        collected_bytes = collect_from_codeparrot_full(output_path, target_bytes, collected_bytes)
 
-    # Источник 2: code_search_net (функции)
+    # Источник 2: lvwerra/codeparrot-clean (50 GB)
     if collected_bytes < target_bytes:
-        collected_bytes = collect_from_code_search_net(output_path, target_bytes, collected_bytes)
+        collected_bytes = collect_from_codeparrot_clean(output_path, target_bytes, collected_bytes)
 
     # Итог
     total_files = 0
