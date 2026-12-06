@@ -1,0 +1,52 @@
+#!/usr/bin/env bash
+# Pre-commit hook: не пускает в коммит секреты (токены, ключи).
+#
+# Установка (один раз на клон):
+#   git config core.hooksPath .githooks
+#
+# Осознанный обход (например, ложное срабатывание):
+#   SKIP_SECRET_SCAN=1 git commit ...
+#
+# Проверяет ВЕСЬ индекс (staged-содержимое), а не только изменённые строки,
+# поэтому ловит секрет и в уже отслеживаемом файле, который правится сейчас.
+
+set -uo pipefail
+
+if [ "${SKIP_SECRET_SCAN:-0}" = "1" ]; then
+    echo "⚠️  SKIP_SECRET_SCAN=1 — проверка на секреты пропущена"
+    exit 0
+fi
+
+# ERE-паттерны. Ведущий (^|[^A-Za-z0-9_-]) отсекает ложные срабатывания
+# вроде "task-0123..." для sk-токенов.
+PATTERN='(^|[^A-Za-z0-9_])hf_[A-Za-z0-9]{30,}'
+PATTERN+='|(^|[^A-Za-z0-9_-])gh[pousr]_[A-Za-z0-9]{30,}'
+PATTERN+='|(^|[^A-Za-z0-9_])github_pat_[A-Za-z0-9_]{30,}'
+PATTERN+='|(^|[^A-Za-z0-9_-])sk-[A-Za-z0-9]{20,}'
+PATTERN+='|(^|[^A-Za-z0-9_])sk-proj-[A-Za-z0-9_-]{20,}'
+PATTERN+='|(^|[^A-Za-z0-9_])(AKIA|ASIA)[0-9A-Z]{16}'
+PATTERN+='|(^|[^A-Za-z0-9_])AIza[0-9A-Za-z_-]{35}'
+PATTERN+='|(^|[^A-Za-z0-9_])xox[baprs]-[A-Za-z0-9-]{10,}'
+PATTERN+='|(^|[^A-Za-z0-9_])glpat-[A-Za-z0-9_-]{20,}'
+PATTERN+='|-----BEGIN ([A-Z]+ )?PRIVATE KEY-----'
+
+# --cached = искать в индексе; -I = пропускать бинарники.
+matches=$(git grep --cached -nI -E "$PATTERN" -- . ':(exclude).env' 2>/dev/null)
+status=$?
+
+if [ "$status" -eq 0 ] && [ -n "$matches" ]; then
+    echo ""
+    echo "🚫 Коммит заблокирован: в staged-файлах найден секрет."
+    echo ""
+    # Маскируем длинные токены в выводе, чтобы не светить их в терминале.
+    printf '%s\n' "$matches" | sed -E 's/([A-Za-z0-9_-]{6})[A-Za-z0-9_-]{8,}/\1…[скрыто]/g' | sed 's/^/   /'
+    echo ""
+    echo "   Что делать:"
+    echo "   1) Уберите секрет из файла (храните в .env — он в .gitignore)."
+    echo "   2) git add <файл> и повторите коммит."
+    echo "   3) Если это ложное срабатывание: SKIP_SECRET_SCAN=1 git commit ..."
+    echo ""
+    exit 1
+fi
+
+exit 0

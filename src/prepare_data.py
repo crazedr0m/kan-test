@@ -5,11 +5,36 @@
 1. transformersbook/codeparrot — 180 GB, 22M Python файлов (основной)
 2. lvwerra/codeparrot-clean — 50 GB, 5.3M файлов (запасной)
 """
-from datasets import load_dataset
 import os
 import sys
 
-DATA_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'data')
+PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+DATA_DIR = os.path.join(PROJECT_ROOT, 'data')
+
+
+def _load_dotenv(path=os.path.join(PROJECT_ROOT, '.env')):
+    """Подхватить KEY=VALUE из .env (без внешних зависимостей).
+
+    Секреты (HF_TOKEN) хранятся только в .env, который в .gitignore.
+    Уже заданные переменные окружения не перезаписываются.
+    """
+    if not os.path.exists(path):
+        return
+    with open(path, encoding='utf-8') as f:
+        for line in f:
+            line = line.strip()
+            if not line or line.startswith('#') or '=' not in line:
+                continue
+            key, _, value = line.partition('=')
+            key, value = key.strip(), value.strip().strip('"\'')
+            if key and value and key not in os.environ:
+                os.environ[key] = value
+
+
+_load_dotenv()
+
+# datasets/huggingface_hub читают HF_TOKEN из окружения автоматически.
+from datasets import load_dataset  # noqa: E402  (после загрузки .env)
 
 
 def collect_from_codeparrot_full(output_path, target_bytes, collected_bytes):

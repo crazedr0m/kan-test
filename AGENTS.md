@@ -72,6 +72,15 @@ python src/kernels.py
 - Чекпоинт: `checkpoints/cheby_pycode_1050ti.pt`, лог обучения — `outputs/logs/train.log`
 - Triton kernel: `src/kernels.py` — elementwise fusion (tanh+Chebyshev), 1.2x на 512→512
 
+## Секреты и git-хуки
+
+- Секреты **только** в `.env` (в `.gitignore`, права `600`); шаблон — `.env.example`
+- `src/prepare_data.py` сам читает `.env` (без `python-dotenv`); `HF_TOKEN` подхватывается `huggingface_hub`
+- Pre-commit хук `.githooks/pre-commit` блокирует коммит с токенами/ключами:
+  - включить в клоне: `git config core.hooksPath .githooks`
+  - обход ложного срабатывания: `SKIP_SECRET_SCAN=1 git commit ...`
+- История репозитория очищена от старого HF-токена (git-filter-repo); токен ротирован
+
 ## Local models (Ollama) — для WSP
 
 - Хранилище: `/tank/home/giv/AI/data/ollama/models` (~456 GB)
