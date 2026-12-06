@@ -56,18 +56,28 @@ python src/kernels.py
 - **KAN**: FastChebyKANLayer, полиномы Чебышева degree=3
 - **Внимание**: Линейное (ChebyRoPEAttention) с RoPE позиционным кодированием
 - **Токенизатор**: BPE, vocab_size=8192, ByteLevel
-- **Оптимизация**: torch.compile (mode=reduce-overhead), gradient checkpointing
-- **Параметров**: ~90 млн
-- **VRAM**: ~500 MB
+- **Оптимизация**: torch.compile (`max-autotune-no-cudagraphs`), gradient checkpointing, bfloat16
+- **Параметров**: ~122 млн (base) / ~134 млн (multi-cycle)
+- **VRAM при обучении**: ~4.8-5.9 GB (batch=8), максимум 12 GB
+- **Датасет**: 200 MB, 32K Python файлов (codeparrot)
 
 ## Conventions
 
 - Модель: `src/model.py` — `PyCodeChebyKAN` использует `FastChebyKANLayer` с полиномами Чебышева
 - Тренинг: `bfloat16` для стабильности градиентов, `CosineAnnealingLR`, `clip_grad_norm=1.0`
-- Batch size: 2 (идеально для 4 ГБ VRAM), `grad_accum=8`
+- Batch size: 8, `grad_accum=2` (effective batch = 16), настраивается в `config.yaml`
+- Все hyperparams — в корневом `config.yaml` (менять без правки кода)
+- `resume: true` в конфиге = warm start из чекпоинта (не с нуля)
 - Датасет хранится в `data/ml_dataset.txt`, токенизатор — `data/py_kan_tok.json`
-- Чекпоинт: `checkpoints/cheby_pycode_1050ti.pt`
-- Triton kernel: `src/kernels.py` — точный, но медленнее cuBLAS (использовать для отладки)
+- Чекпоинт: `checkpoints/cheby_pycode_1050ti.pt`, лог обучения — `outputs/logs/train.log`
+- Triton kernel: `src/kernels.py` — elementwise fusion (tanh+Chebyshev), 1.2x на 512→512
+
+## Local models (Ollama) — для WSP
+
+- Хранилище: `/tank/home/giv/AI/data/ollama/models` (~456 GB)
+- Каталог моделей и идеи применения: **`docs/ollama-models.md`**
+- Ключевое для 3060 (влезает): `qwen2.5-coder:7b/14b`, `qwen3-embedding:0.6b`, `bge-m3`
+- Запуск: `OLLAMA_MODELS=/tank/home/giv/AI/data/ollama/models ollama serve`
 
 ## Pitfalls
 
