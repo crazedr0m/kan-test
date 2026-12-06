@@ -92,6 +92,25 @@ def main():
     print(f"Модель: {total_params:,} параметров ({total_params/1e6:.1f}M)")
     sys.stdout.flush()
 
+    # Warm start: загружаем веса из существующего чекпоинта
+    resume_ckpt = os.path.join(CKPT_DIR, f"{C['name']}.pt")
+    if T.get('resume', False) and os.path.exists(resume_ckpt):
+        print(f"Resume: загрузка весов из {resume_ckpt}...")
+        sys.stdout.flush()
+        state = torch.load(resume_ckpt, map_location='cpu', weights_only=True)
+        # Проверка на NaN/Inf
+        bad = [k for k, v in state.items() if torch.isnan(v).any() or torch.isinf(v).any()]
+        if bad:
+            print(f"⚠️  Чекпоинт содержит NaN/Inf в {len(bad)} тензорах — обучение с нуля")
+        else:
+            missing, unexpected = model.load_state_dict(state, strict=False)
+            print(f"✅ Веса загружены ({len(state)} ключей)"
+                  + (f", пропущено {len(missing)}" if missing else ""))
+        sys.stdout.flush()
+    elif T.get('resume', False):
+        print(f"Resume включён, но чекпоинт не найден: {resume_ckpt} — обучение с нуля")
+        sys.stdout.flush()
+
     optimizer = torch.optim.AdamW(model.parameters(), lr=T['lr'], weight_decay=T['weight_decay'])
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
         optimizer, T_max=len(loader) * T['epochs'] // T['grad_accum'], eta_min=T['lr_min']
